@@ -1776,7 +1776,8 @@ logfl_contest_score (const LogflExchDef *def, LogflCty *cty,
  * all, so no assisted tag. The sponsor lists no Cabrillo values (the
  * rules point at wwrof.org/cabrillo), so these are the v3 words for what
  * the rules allow; they never mention a checklog, hence no operator list.
- * SWL is not modeled. */
+ * SWL is not modeled. Single band is one class to the robot: a header of
+ * 20M / LOW / CW came back as SINGLE-OP 20M HIGH MIXED (2026-11-28). */
 #define CAB_LZDX \
   "[cabrillo]\n" \
   "band=ALL;80M;40M;20M;15M;10M;\n" \
@@ -2308,8 +2309,9 @@ static const LogflContestPreset presets[] = {
    * LZ DX is the ADIF Contest_ID (3.1.8, read 2026-11-12) — with a space,
    * which a Cabrillo CONTEST value cannot hold (wwrof.org header spec:
    * A-Z, 0-9 and hyphen). The sponsor names no value; win.c writes LZ-DX,
-   * as another logger does (not1mm's LZ DX plugin) — unconfirmed until
-   * the first upload. */
+   * as another logger does (not1mm's LZ DX plugin). Confirmed live: the
+   * BFRA robot accepted OK1BR's 2026 log under it, and its count was the
+   * app's — 128 points × (5 zones + 7 districts). */
   { "LZ DX", "LZ DX",
     "[exchange]\ntx_serial=false\nfields=exch;\n"
     "points=" PTS_LZDX "\nmult=" MULT_LZDX "\n"
