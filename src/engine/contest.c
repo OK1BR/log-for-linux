@@ -5,6 +5,7 @@
 #include "contest.h"
 #include "adif.h"
 
+#include <math.h>
 #include <string.h>
 
 GQuark
@@ -48,6 +49,7 @@ logfl_exch_def_free (LogflExchDef *def)
       g_strfreev (def->cab[t]);
       g_strfreev (def->cab_inside[t]);
     }
+  g_free (def->cab_contest);
   g_free (def);
 }
 
@@ -176,6 +178,7 @@ pts_parse (LogflExchDef *def, const char *value, GError **error)
     { "same-zone",   LOGFL_PTS_SAME_ZONE,   FALSE },
     { "exch-text",   LOGFL_PTS_EXCH_TEXT,   FALSE },
     { "mode",        LOGFL_PTS_MODE,        TRUE  },
+    { "grid-km",     LOGFL_PTS_GRID_KM,     TRUE  },
     { "default",     LOGFL_PTS_DEFAULT,     FALSE },
   };
 
@@ -202,6 +205,14 @@ pts_parse (LogflExchDef *def, const char *value, GError **error)
       if (k == G_N_ELEMENTS (kinds) || (arg != NULL) != kinds[k].has_arg
           || (arg && !*g_strstrip (arg)))
         goto bad;
+      /* The step is a distance, and the score is divided by it: a whole
+       * number of km above zero, nothing else. */
+      if (kinds[k].kind == LOGFL_PTS_GRID_KM)
+        {
+          char *end = NULL;
+          if (g_ascii_strtoll (arg, &end, 10) <= 0 || *end)
+            goto bad;
+        }
 
       LogflPtsTerm term = { .kind = kinds[k].kind,
                             .arg = arg ? g_ascii_strup (arg, -1) : NULL };
@@ -272,6 +283,8 @@ mult_parse (LogflExchDef *def, const char *value, GError **error)
             goto bad;
           def->mult |= LOGFL_MULT_CALL_AREAS;
         }
+      else if (g_str_equal (*t, "grid-field"))
+        def->mult |= LOGFL_MULT_GRID_FIELD;
       else if (g_str_equal (*t, "dxcc"))
         def->mult |= LOGFL_MULT_DXCC;
       else if (g_str_has_prefix (*t, "dxcc-except:"))
@@ -385,6 +398,25 @@ logfl_exch_def_parse (const char *text, GError **error)
   if (def->counts_name && !*g_strstrip (def->counts_name))
     g_clear_pointer (&def->counts_name, g_free);
 
+  char *dup = g_key_file_get_string (kf, "exchange", "dup", NULL);
+  if (dup)
+    {
+      g_strstrip (dup);
+      if (g_str_equal (dup, "band"))
+        def->dup_any_mode = TRUE;
+      else if (!g_str_equal (dup, "band-mode") && *dup)
+        {
+          /* Loud, like an unknown counts=: under a rule this build does
+           * not know it would score dupes, or zero good QSOs. */
+          g_set_error (error, LOGFL_CONTEST_ERROR, LOGFL_CONTEST_ERROR_PARSE,
+                       "unknown dup rule \"%s\"", dup);
+          g_free (dup);
+          logfl_exch_def_free (def);
+          return NULL;
+        }
+      g_free (dup);
+    }
+
   char *pts = g_key_file_get_string (kf, "exchange", "points", NULL);
   if (pts)
     {
@@ -481,6 +513,28 @@ logfl_exch_def_parse (const char *text, GError **error)
         }
     }
 
+  /* It heads the file the sponsor's robot reads: the characters a CONTEST
+   * value may hold (wwrof.org Cabrillo v3 header: A-Z, 0-9, hyphen), or
+   * the parse fails — a name the robot cannot place is a log it turns
+   * away. */
+  def->cab_contest = g_key_file_get_string (kf, "cabrillo", "contest", NULL);
+  if (def->cab_contest)
+    {
+      g_strstrip (def->cab_contest);
+      for (const char *c = def->cab_contest; *c; c++)
+        if (!g_ascii_isupper (*c) && !g_ascii_isdigit (*c) && *c != '-')
+          {
+            g_set_error (error, LOGFL_CONTEST_ERROR,
+                         LOGFL_CONTEST_ERROR_PARSE,
+                         "cabrillo contest \"%s\" is no CONTEST value",
+                         def->cab_contest);
+            logfl_exch_def_free (def);
+            return NULL;
+          }
+      if (!*def->cab_contest)
+        g_clear_pointer (&def->cab_contest, g_free);
+    }
+
   gsize n_keys = 0;
   char **keys =
     g_key_file_get_string_list (kf, "exchange", "fields", &n_keys, NULL);
@@ -556,6 +610,8 @@ logfl_exch_def_serialize (const LogflExchDef *def)
     g_key_file_set_string (kf, "exchange", "counts_name", def->counts_name);
   g_key_file_set_boolean (kf, "exchange", "zero_own_country",
                           def->zero_own_country);
+  if (def->dup_any_mode)
+    g_key_file_set_string (kf, "exchange", "dup", "band");
 
   if (def->points)
     {
@@ -563,7 +619,8 @@ logfl_exch_def_serialize (const LogflExchDef *def)
         [LOGFL_PTS_COUNTRY] = "country", [LOGFL_PTS_OWN_COUNTRY] = "own-country",
         [LOGFL_PTS_SAME_CONT] = "same-cont", [LOGFL_PTS_OTHER_CONT] = "other-cont",
         [LOGFL_PTS_SAME_ZONE] = "same-zone", [LOGFL_PTS_EXCH_TEXT] = "exch-text",
-        [LOGFL_PTS_MODE] = "mode", [LOGFL_PTS_DEFAULT] = "default",
+        [LOGFL_PTS_MODE] = "mode", [LOGFL_PTS_GRID_KM] = "grid-km",
+        [LOGFL_PTS_DEFAULT] = "default",
       };
       GString *s = g_string_new (NULL);
       for (guint i = 0; i < def->points->len; i++)
@@ -591,6 +648,7 @@ logfl_exch_def_serialize (const LogflExchDef *def)
         { LOGFL_MULT_PREFIX, "prefix" },
         { LOGFL_MULT_CALL_AREAS, "call-areas" },
         { LOGFL_MULT_DXCC, "dxcc" },
+        { LOGFL_MULT_GRID_FIELD, "grid-field" },
       };
       for (gsize i = 0; i < G_N_ELEMENTS (srcs); i++)
         {
@@ -651,6 +709,8 @@ logfl_exch_def_serialize (const LogflExchDef *def)
   g_key_file_set_value (kf, "exchange", "fields", list->str);
   g_string_free (list, TRUE);
 
+  if (def->cab_contest)
+    g_key_file_set_string (kf, "cabrillo", "contest", def->cab_contest);
   for (int t = 0; t < LOGFL_CAB_N_TAGS; t++)
     {
       if (def->cab[t])
@@ -723,6 +783,15 @@ route_value (LogflQso *q, const char *target, const char *val)
     join_str (&q->srx_string, val);
   else if (g_str_equal (target, "STX_STRING"))
     join_str (&q->stx_string, val);
+  else if (g_str_equal (target, "GRIDSQUARE"))
+    {
+      /* The grid has a column of its own, and is the exchange where a
+       * contest takes it for one (FT Challenge): into the column, and into
+       * SRX_STRING like every exchange value — see below. */
+      g_free (q->gridsquare);
+      q->gridsquare = g_strdup (val);
+      join_str (&q->srx_string, val);
+    }
   else
     {
       /* Not a store column — ride in extras as a regular ADIF tag, the
@@ -1074,6 +1143,56 @@ exch_tokens (const LogflQso *q)
   return (char **) g_ptr_array_free (a, FALSE);
 }
 
+/* Field and square of a Maidenhead locator — "JO70", or the start of a
+ * longer one — as the centre of the square in degrees: a field is 20° of
+ * longitude by 10° of latitude from 180° W, 90° S, a square 2° by 1°.
+ * FALSE for anything else: nothing, a half-typed grid, and the contest
+ * sponsors' "ZZ00" for a station that sent none (fields end at R). */
+static gboolean
+grid_centre (const char *grid, double *lat, double *lon)
+{
+  if (!grid || strlen (grid) < 4)
+    return FALSE;
+  char f0 = g_ascii_toupper (grid[0]), f1 = g_ascii_toupper (grid[1]);
+  if (f0 < 'A' || f0 > 'R' || f1 < 'A' || f1 > 'R'
+      || !g_ascii_isdigit (grid[2]) || !g_ascii_isdigit (grid[3]))
+    return FALSE;
+  *lon = (f0 - 'A') * 20.0 - 180.0 + (grid[2] - '0') * 2.0 + 1.0;
+  *lat = (f1 - 'A') * 10.0 - 90.0 + (grid[3] - '0') * 1.0 + 0.5;
+  return TRUE;
+}
+
+double
+logfl_grid_distance_km (const char *a, const char *b)
+{
+  double lat1, lon1, lat2, lon2;
+  if (!grid_centre (a, &lat1, &lon1) || !grid_centre (b, &lat2, &lon2))
+    return -1.0;
+  /* Haversine: the shorter arc of the great circle by construction, and
+   * steady for two squares side by side, where the cosine form is not. */
+  const double rad = G_PI / 180.0;
+  double sdlat = sin ((lat2 - lat1) * rad / 2.0);
+  double sdlon = sin ((lon2 - lon1) * rad / 2.0);
+  double h = sdlat * sdlat
+             + cos (lat1 * rad) * cos (lat2 * rad) * sdlon * sdlon;
+  return 2.0 * 6371.0 * asin (sqrt (MIN (h, 1.0)));
+}
+
+/* The grid an exchange column carries (srx_string, stx_string): its first
+ * token when that reads as a locator, cut to the four characters the
+ * contests exchange, uppercase. Caller frees; NULL when the side sent
+ * none — an empty exchange, or "ZZ00". */
+static char *
+exch_grid (const char *exch)
+{
+  if (!exch)
+    return NULL;
+  while (*exch == ' ' || *exch == '\t')
+    exch++;
+  double lat, lon;
+  return grid_centre (exch, &lat, &lon) ? g_ascii_strup (exch, 4) : NULL;
+}
+
 /* CQ zone of a W/VE QTH as the CQ WW RTTY exchange carries it (rules
  * IV.C.3: USPS state codes, DC and the sponsor's 14 Canadian call-area
  * codes), from the WAZ zone definitions (cqww.com/cq_waz_list.htm) laid
@@ -1183,6 +1302,16 @@ store_column (const char *target)
          || g_str_equal (target, "STX_STRING");
 }
 
+/* The grid is a store column as well, though none of the exchange's: a
+ * value routed there sits in gridsquare and, like every exchange value, in
+ * SRX_STRING (route_value) — so an edit of the exchange takes the column
+ * along, and no tag goes to extras. */
+static gboolean
+grid_column (const char *target)
+{
+  return g_str_equal (target, "GRIDSQUARE");
+}
+
 void
 logfl_exch_remirror (const LogflExchDef *def, LogflQso *qso)
 {
@@ -1198,7 +1327,9 @@ logfl_exch_remirror (const LogflExchDef *def, LogflQso *qso)
       const LogflExchField *f = def->fields->pdata[i];
       const char *names[] = { f->adif_num, f->adif_text };
       for (guint k = 0; k < G_N_ELEMENTS (names); k++)
-        if (!store_column (names[k]))
+        if (grid_column (names[k]))
+          g_clear_pointer (&qso->gridsquare, g_free);
+        else if (!store_column (names[k]))
           {
             char *rest = logfl_adif_extras_drop (qso->extras, names[k]);
             g_free (qso->extras);
@@ -1235,7 +1366,12 @@ logfl_exch_remirror (const LogflExchDef *def, LogflQso *qso)
       t++;
       const char *target = f->type != LOGFL_EXCH_TEXT && digits
                              ? f->adif_num : f->adif_text;
-      if (!store_column (target))
+      if (grid_column (target))
+        {
+          g_free (qso->gridsquare);
+          qso->gridsquare = g_strdup (v);
+        }
+      else if (!store_column (target))
         g_string_append_printf (e, "<%s:%zu>%s", target, strlen (v), v);
     }
   g_strfreev (tok);
@@ -1247,6 +1383,45 @@ logfl_exch_remirror (const LogflExchDef *def, LogflQso *qso)
       g_string_free (e, TRUE);
       qso->extras = NULL;
     }
+}
+
+gboolean
+logfl_exch_def_takes_ft (const LogflExchDef *def)
+{
+  if (!def || def->tx_serial || def->fields->len == 0)
+    return FALSE;
+  for (guint i = 0; i < def->fields->len; i++)
+    {
+      const LogflExchField *f = def->fields->pdata[i];
+      if (f->type != LOGFL_EXCH_TEXT || !grid_column (f->adif_text))
+        return FALSE;
+    }
+  return TRUE;
+}
+
+void
+logfl_exch_apply_ft (const LogflExchDef *def, const char *my_exch,
+                     LogflQso *qso)
+{
+  g_return_if_fail (logfl_exch_def_takes_ft (def) && qso != NULL);
+
+  char *sent = exch_grid (qso->my_gridsquare);
+  if (!sent && my_exch)
+    {
+      sent = g_strstrip (g_ascii_strup (my_exch, -1));
+      if (!*sent)
+        g_clear_pointer (&sent, g_free);
+    }
+  g_free (qso->stx_string);
+  qso->stx_string = sent;
+  g_free (qso->srx_string);
+  qso->srx_string = exch_grid (qso->gridsquare);
+}
+
+const char *
+logfl_exch_def_dup_mode (const LogflExchDef *def, const char *mode)
+{
+  return def && def->dup_any_mode ? NULL : mode;
 }
 
 /* The mode a scoring rule means: "once on phone and once on CW" (ARRL
@@ -1312,6 +1487,23 @@ pts_eval (const LogflExchDef *def, const LogflQso *q,
                     && g_ascii_strcasecmp (theirs_m, mode_class (t->arg)) == 0;
           }
           break;
+        case LOGFL_PTS_GRID_KM:
+          {
+            /* Between the grid we sent and the one we got — the two the
+             * sponsor's checker has. A QSO whose sent exchange names no
+             * grid still has the station's own. */
+            char *sent = exch_grid (q->stx_string);
+            char *rcvd = exch_grid (q->srx_string);
+            double km =
+              logfl_grid_distance_km (sent ? sent : q->my_gridsquare, rcvd);
+            g_free (sent);
+            g_free (rcvd);
+            int base = low ? t->points_low : t->points;
+            if (km < 0)
+              return base;
+            return base + (int) (km / (double) g_ascii_strtoll (t->arg, NULL,
+                                                                10));
+          }
         case LOGFL_PTS_DEFAULT:
           match = TRUE;
           break;
@@ -1448,6 +1640,16 @@ mult_eval (const LogflExchDef *def, const LogflQso *q,
           g_strfreev (tok);
         }
     }
+  if (def->mult & LOGFL_MULT_GRID_FIELD)
+    {
+      char *grid = exch_grid (q->srx_string);
+      if (grid)
+        {
+          grid[2] = '\0';
+          mult_take (def, q, "g", grid, seen, label, mults);
+          g_free (grid);
+        }
+    }
   if (def->mult & LOGFL_MULT_PREFIX)
     {
       char *key = logfl_wpx_prefix (q->call);
@@ -1501,9 +1703,12 @@ logfl_contest_score (const LogflExchDef *def, LogflCty *cty,
 
       if (!q->call || !*q->call)
         continue;
+      /* Once per band and mode — or once per band, where the def says so
+       * (FT Challenge: FT4 after FT8 on one band is a dupe). */
       char *dupkey = g_strdup_printf ("%s|%s|%s", q->call,
                                       q->band ? q->band : "",
-                                      q->mode ? q->mode : "");
+                                      def->dup_any_mode || !q->mode
+                                        ? "" : q->mode);
       if (g_hash_table_contains (dup, dupkey))
         {
           g_free (dupkey);       /* dupe: 0 points, no multiplier */
@@ -1590,6 +1795,11 @@ logfl_contest_score (const LogflExchDef *def, LogflCty *cty,
 #define ENT_ARRL10  "K,KL,KH6,VE,XE"
 #define PTS_ARRL10  "mode:CW=4;mode:PH=2;"
 #define MULT_ARRL10 "exch-text:" ENT_ARRL10 "+dxcc-except:" ENT_ARRL10
+/* FT Challenge (rttycontesting.com/ft-challenge/rules §5, read
+ * 2026-12-01): a point, and one more for each 3000 km between the two grid
+ * squares; the grid fields are the multipliers. */
+#define PTS_FTC     "grid-km:3000=1;"
+#define MULT_FTC    "grid-field"
 
 /* Entry categories per preset ([cabrillo]) — shared with the backfill like
  * the scoring text above. Read 2026-09-20 from the sponsors' rules and
@@ -1804,6 +2014,28 @@ logfl_contest_score (const LogflExchDef *def, LogflCty *cty,
   "transmitter=ONE;\n" \
   "assisted=ASSISTED;NON-ASSISTED;\n" \
   "overlay=LIMITED;\n"
+/* FT Challenge rules §3 and the header on the sponsor's Cabrillo page
+ * (rttycontesting.com/ft-challenge/cabrillo, read 2026-12-01): Single
+ * Operator Low (100 W) or QRP (5 W), Multi Operator Low, all band only;
+ * one overlay, CLASSIC (one radio; two are allowed otherwise, 7.17).
+ * "QSO finding assistance is permitted in all entry categories" (7.12)
+ * and the sponsor's header carries CATEGORY-ASSISTED: ASSISTED. Over
+ * 100 W a log is a checklog (7.15) — HIGH is there for that entry alone.
+ * CATEGORY-MODE in the sponsor's header is RTTY, in a contest where "only
+ * FT4 and FT8 modes are permitted" (7.11): DIGI, the Cabrillo v3 word for
+ * them, comes first, RTTY stays for a robot that insists on its sample.
+ * The upload form asks for operator, overlay and power once more.
+ * CONTEST: FT-CHALLENGE heads the sponsor's sample. */
+#define CAB_FTC \
+  "[cabrillo]\n" \
+  "contest=FT-CHALLENGE\n" \
+  "operator=SINGLE-OP;MULTI-OP;CHECKLOG;\n" \
+  "band=ALL;\n" \
+  "power=LOW;QRP;HIGH;\n" \
+  "mode=DIGI;RTTY;\n" \
+  "transmitter=ONE;TWO;\n" \
+  "assisted=ASSISTED;\n" \
+  "overlay=CLASSIC;\n"
 
 guint
 logfl_contest_backfill_validity (LogflStore *s, GError **error)
@@ -2352,6 +2584,43 @@ static const LogflContestPreset presets[] = {
     CAB_ARRL10
     "[field:exch]\nlabel=Nr/State\ntype=auto\nrequired=true\n",
     NULL },
+  /* International FT Challenge (rttycontesting.com/ft-challenge: rules
+   * headed "5-6 December 2026", FAQ and Cabrillo page, read 2026-12-01):
+   * FT4 and FT8 on 80-10 m, worked with the standard messages — the
+   * exchange is the 4-character grid, and the SNR rides in the RST
+   * columns. "Any station may work any other station": no validity rule.
+   * "Stations may be worked once per band regardless of mode (FT4 or
+   * FT8)" — dup=band. The second QSO is logged all the same (FAQ: taking
+   * it out costs the other station a NIL), it just scores nothing.
+   * Scoring §5: "one (1) point plus one (1) point for each 3000 km between
+   * Grid Square centers of the QSO partners. (e.g., 5541 km = 2 points).
+   * Short-path distances are used"; a multiplier "for each different
+   * 2-character Grid Field contacted on each band". The rules do not spell
+   * out points × multipliers; the 2025 results do — W1UE's 668,244 is 233
+   * multipliers × 2,868, N8HRZ's 582,624 is 238 × 2,448.
+   * A station that never sent its grid — non-contesters answer with the
+   * report — is "ZZ00" to the sponsor: one point, no multiplier. The log
+   * keeps that grid empty (ZZ00 is no locator, and GRIDSQUARE goes out in
+   * every ADIF export); the Cabrillo line carries the placeholder, as the
+   * sponsor's upload would fill it in.
+   * The QSOs come from the FT program over the WSJT-X UDP link, not from
+   * the entry row: logfl_exch_def_takes_ft.
+   * Not modeled: the 24 hours of scoring time with off times of at least
+   * 30 minutes (2.1-2.3 — the sponsor's checker counts them and wants every
+   * QSO left in the log); the band — a QSO off the five bands scores like
+   * any other.
+   * ADIF 3.1.8 lists no Contest_ID for it (adif.org, read 2026-12-01), so
+   * the preset prefills none and the QSOs go out in ADIF without one. The
+   * Cabrillo CONTEST value, FT-CHALLENGE, is the sponsor's own (the header
+   * on its Cabrillo page) and rides in the definition: [cabrillo]
+   * contest=. */
+  { "FT Challenge", NULL,
+    "[exchange]\ntx_serial=false\nfields=grid;\ndup=band\n"
+    "points=" PTS_FTC "\nmult=" MULT_FTC "\n"
+    CAB_FTC
+    "[field:grid]\nlabel=Grid\ntype=text\nadif_text=GRIDSQUARE\n"
+    "required=false\ncab_placeholder=ZZ00\n",
+    "Grid, 4 characters (JO70)" },
   { "Custom", NULL,
     "[exchange]\ntx_serial=false\nfields=exch;\n"
     "[field:exch]\nlabel=Exch\ntype=auto\nrequired=false\n",

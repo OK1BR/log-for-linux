@@ -89,13 +89,19 @@ typedef enum {
   LOGFL_PTS_MODE,              /* the QSO was made in mode arg — phone (SSB,
                                   AM, FM) is one mode, "PH" (ARRL 10 m: CW
                                   4, phone 2) */
+  LOGFL_PTS_GRID_KM,           /* always matches: the points, plus one for
+                                  each arg km between the centres of the
+                                  two grid squares exchanged (FT Challenge:
+                                  1 + 1 per 3000 km); the points alone when
+                                  a side sent no grid */
   LOGFL_PTS_DEFAULT,           /* always matches */
 } LogflPtsKind;
 
 typedef struct {
   LogflPtsKind kind;
   char *arg;                   /* COUNTRY: the prefix ("YO"); MODE: the
-                                  mode ("CW", "PH"); else NULL */
+                                  mode ("CW", "PH"); GRID_KM: the step in
+                                  km ("3000"); else NULL */
   int points;                  /* 20 m and shorter */
   int points_low;              /* 160/80/40 m (== points unless "N/L") */
 } LogflPtsTerm;
@@ -121,6 +127,9 @@ typedef enum {
                                         minus the WAE-only entities of cty —
                                         Sicily is Italy here (ARRL contests
                                         count the DXCC list) */
+  LOGFL_MULT_GRID_FIELD    = 1 << 9, /* Maidenhead field: the first two
+                                        letters of the received grid ("JO"
+                                        of JO70 — FT Challenge) */
 } LogflMultSource;
 
 /* --- Cabrillo entry categories -------------------------------------------
@@ -152,6 +161,9 @@ typedef struct {
   char *counts_name;           /* ENTITIES: what the list is called, for the
                                   operator ("Scandinavian"); may be NULL */
   gboolean zero_own_country;   /* valid but 0 points (CQ WW own country) */
+  gboolean dup_any_mode;       /* a station counts once per band, whatever
+                                  the mode (FT Challenge: FT4 after FT8 is
+                                  a dupe); FALSE = once per band and mode */
   GArray *points;              /* LogflPtsTerm, ordered; NULL = no rule */
   guint mult;                  /* LogflMultSource mask; 0 = no rule */
   char *mult_exch_from;        /* EXCH counts only from this DXCC prefix
@@ -179,6 +191,10 @@ typedef struct {
   char **cab_inside[LOGFL_CAB_N_TAGS]; /* … for an entrant inside
                                   counts_entities (SAC: Scandinavia); NULL =
                                   the same as cab[] */
+  char *cab_contest;           /* the sponsor's CONTEST value, where the
+                                  contest has no ADIF Contest_ID to derive
+                                  it from (FT Challenge); NULL = from the
+                                  contest's ADIF id */
 } LogflExchDef;
 
 /* Serialized form is GKeyFile text:
@@ -188,18 +204,27 @@ typedef struct {
  *   counts=eu-dx           # all|eu-dx|eu-only|entities:LA,SM,…; missing = all
  *   counts_name=Scandinavian   # entities: only — names the list in the UI
  *   zero_own_country=false
+ *   dup=band               # band-mode (default: a station counts once per
+ *                          # band and mode) | band (once per band, whatever
+ *                          # the mode)
  *   points=country:YO=8;own-country=1;same-cont=2;other-cont=4;
  *                          # ordered, first match wins; N/L = low-band
  *                          # (160/80/40) override, e.g. other-cont=3/6;
  *                          # mode:CW=4;mode:PH=2; scores by the QSO's mode
- *                          # (PH = phone: SSB, AM, FM)
+ *                          # (PH = phone: SSB, AM, FM); grid-km:3000=1;
+ *                          # scores 1 plus one point for each 3000 km
+ *                          # between the two grid squares exchanged
  *   mult=exch:YO+country   # country|country-areas|cqzone|zone|exch[:PFX]|
  *                          # exch-text[:K,VE,…]|prefix|call-areas:LA,SM,…|
- *                          # dxcc|dxcc-except:K,VE,…, joined with +
+ *                          # dxcc|dxcc-except:K,VE,…|grid-field, joined
+ *                          # with +
  *   mult_scope=contest     # band (default) | contest | band-mode | mode
  *                          # (once per band and mode | once per mode)
  *   mult_weight=80m:4;40m:3;20m:2;15m:2;10m:2   # WAE band bonus
- *   [cabrillo]             # optional; allowed CATEGORY-* values per tag:
+ *   [cabrillo]             # optional
+ *   contest=FT-CHALLENGE   # the CONTEST value of a contest ADIF lists no
+ *                          # Contest_ID for; one token of A-Z, 0-9, hyphen
+ *                          # allowed CATEGORY-* values per tag:
  *   band=ALL;LOW-BAND;     # operator|band|power|mode|transmitter|assisted|
  *                          # overlay|station — the default first; an empty
  *                          # value = the tag stays out of the header; a
@@ -214,9 +239,9 @@ typedef struct {
  *   required=true
  *   cab_placeholder=DX     # the Cabrillo QSO line's stand-in when a side
  *                          # did not send this field; one token
- * An unknown points term or mult source fails the parse loudly, like an
- * unknown counts= rule — a build must never silently score wrong. NB the
- * round-trip asymmetry: this build carries points/mult through
+ * An unknown points term, mult source or dup rule fails the parse loudly,
+ * like an unknown counts= rule — a build must never silently score wrong.
+ * NB the round-trip asymmetry: this build carries points/mult through
  * parse→serialize, but an older build editing the contest drops them on
  * reserialize (same as counts= before it existed) — the failure mode is
  * the score display disappearing, never wrong data. [cabrillo] rides the
@@ -260,6 +285,40 @@ void logfl_exch_apply (const LogflExchDef *def,
  * corrected 1 → 14 in the table, went out in ADIF as
  * <SRX_STRING:2>14<CQZ:1>1. */
 void logfl_exch_remirror (const LogflExchDef *def, LogflQso *qso);
+
+/* Can a QSO an FT program hands over (WSJT-X UDP "QSO Logged") stand as a
+ * QSO of this contest? Only where the exchange is what the standard FT
+ * messages carry: the grid — every field of the def routes to GRIDSQUARE —
+ * with the report riding in the RST columns. A contest with a serial or a
+ * zone cannot be filled from that packet, and an FT8 QSO made while last
+ * weekend's CW contest is still switched on belongs to the main log. */
+gboolean logfl_exch_def_takes_ft (const LogflExchDef *def);
+
+/* Makes such a QSO one of the contest's: the received exchange is the
+ * first four characters of its grid (GRIDSQUARE itself stays as handed
+ * over) and nothing when the station never sent one; the sent exchange is
+ * the grid the FT program names as ours (MY_GRIDSQUARE — what went out on
+ * the air), the contest's my_exch when it names none. contest_ref is the
+ * caller's to set, as with logfl_exch_apply. */
+void logfl_exch_apply_ft (const LogflExchDef *def, const char *my_exch,
+                          LogflQso *qso);
+
+/* The mode a dup question about a contest under this def is asked with:
+ * the QSO's own where a station counts once per band and mode (the app's
+ * rule, and the answer for a NULL def), NULL — any mode — where the def
+ * counts it once per band (dup=band). Made for the mode argument of
+ * logfl_store_contest_dup_check. */
+const char *logfl_exch_def_dup_mode (const LogflExchDef *def,
+                                     const char *mode);
+
+/* Great-circle distance in km, short path, between the centres of two
+ * Maidenhead squares — "JO70", or the first four characters of a longer
+ * locator. A negative value when either is no locator (NULL, half-typed,
+ * the contest sponsors' "ZZ00" for a station that sent none). On a sphere
+ * of 6371 km, the mean Earth radius: the contest rules that score by it
+ * name no figure, so a QSO a few km off a step may come out one point away
+ * from the sponsor's count. */
+double logfl_grid_distance_km (const char *a, const char *b);
 
 /* "1" → "001" — the on-air serial convention (grows past 999 naturally). */
 char *logfl_exch_serial_format (guint serial);
@@ -337,7 +396,8 @@ typedef struct {
 
 /* Scores one contest's QSOs from my seat. qsos is the logfl_store_list
  * result (ts DESC, id DESC) — walked oldest-first internally. Dupes (same
- * call+band+mode as an earlier QSO) score 0 and bring no multiplier;
+ * call+band+mode as an earlier QSO; call+band under dup=band) score 0 and
+ * bring no multiplier;
  * validity applies (NOT_VALID = nothing, ZERO_POINTS = 0 points but the
  * multiplier still counts — CQ WW own country). Returns a qso-id →
  * LogflQsoScore* table (free with g_hash_table_unref) and fills totals;

@@ -956,6 +956,58 @@ test_presets (void)
   g_assert_true (def->mult_per_mode);
   logfl_exch_def_free (def);
 
+  /* FT Challenge: no ADIF id, for ADIF lists none — the sponsor's CONTEST
+   * value rides in the definition. The grid is the exchange, in GRIDSQUARE,
+   * and not required: a station may never send it, and the Cabrillo line
+   * then carries ZZ00. A station counts once per band; a point plus one
+   * per 3000 km, the grid fields for multipliers, once per band. */
+  const LogflContestPreset *ftc = preset_named ("FT Challenge");
+  g_assert_nonnull (ftc);
+  g_assert_null (ftc->adif_id);
+  def = logfl_exch_def_parse (ftc->exch_def, &err);
+  g_assert_no_error (err);
+  g_assert_false (def->tx_serial);
+  g_assert_cmpuint (def->fields->len, ==, 1);
+  f = def->fields->pdata[0];
+  g_assert_cmpint (f->type, ==, LOGFL_EXCH_TEXT);
+  g_assert_cmpstr (f->adif_text, ==, "GRIDSQUARE");
+  g_assert_false (f->required);
+  g_assert_cmpstr (f->cab_placeholder, ==, "ZZ00");
+  g_assert_cmpint (def->counts, ==, LOGFL_COUNTS_ALL);
+  g_assert_false (def->zero_own_country);
+  g_assert_true (def->dup_any_mode);
+  g_assert_cmpuint (def->points->len, ==, 1);
+  g_assert_cmpint (g_array_index (def->points, LogflPtsTerm, 0).kind, ==,
+                   LOGFL_PTS_GRID_KM);
+  g_assert_cmpstr (g_array_index (def->points, LogflPtsTerm, 0).arg, ==,
+                   "3000");
+  g_assert_cmpint (g_array_index (def->points, LogflPtsTerm, 0).points, ==, 1);
+  g_assert_cmpuint (def->mult, ==, LOGFL_MULT_GRID_FIELD);
+  g_assert_false (def->mult_per_contest);
+  g_assert_false (def->mult_per_mode);
+  g_assert_cmpstr (def->cab_contest, ==, "FT-CHALLENGE");
+  g_assert_cmpstr (def->cab[LOGFL_CAB_MODE][0], ==, "DIGI");
+  g_assert_cmpstr (def->cab[LOGFL_CAB_POWER][0], ==, "LOW");
+  g_assert_cmpstr (def->cab[LOGFL_CAB_BAND][0], ==, "ALL");
+  /* … and all of it survives the round trip the contest dialog puts a
+   * definition through. */
+  char *ftc_text = logfl_exch_def_serialize (def);
+  logfl_exch_def_free (def);
+  def = logfl_exch_def_parse (ftc_text, &err);
+  g_assert_no_error (err);
+  g_free (ftc_text);
+  g_assert_true (def->dup_any_mode);
+  g_assert_cmpint (g_array_index (def->points, LogflPtsTerm, 0).kind, ==,
+                   LOGFL_PTS_GRID_KM);
+  g_assert_cmpstr (g_array_index (def->points, LogflPtsTerm, 0).arg, ==,
+                   "3000");
+  g_assert_cmpuint (def->mult, ==, LOGFL_MULT_GRID_FIELD);
+  g_assert_cmpstr (def->cab_contest, ==, "FT-CHALLENGE");
+  g_assert_cmpstr (((LogflExchField *) def->fields->pdata[0])->cab_placeholder,
+                   ==, "ZZ00");
+  g_assert_true (logfl_exch_def_takes_ft (def));
+  logfl_exch_def_free (def);
+
   /* CQ WW RTTY: the zone plus an optional W/VE QTH (TEXT, so "05 MA" and
    * "ON" stay what they are), everyone works everyone and a same-country
    * QSO scores 1 — never the CW/SSB zero — with the QTH slot's Cabrillo
@@ -1776,6 +1828,16 @@ test_score_errors (void)
     "[exchange]\nfields=nr;\npoints=mode: =4;\n",
     /* A placeholder lands on a QSO line: one token, nothing else. */
     "[exchange]\nfields=q;\n[field:q]\ntype=text\ncab_placeholder=D X\n",
+    /* The step of a distance term: a whole number of km above zero. */
+    "[exchange]\nfields=g;\npoints=grid-km=1;\n",
+    "[exchange]\nfields=g;\npoints=grid-km:0=1;\n",
+    "[exchange]\nfields=g;\npoints=grid-km:3000x=1;\n",
+    "[exchange]\nfields=g;\nmult=grid-fields\n",
+    /* Under a dup rule this build does not know it would score dupes. */
+    "[exchange]\nfields=g;\ndup=mode\n",
+    /* The CONTEST value heads the file a robot reads: A-Z, 0-9, hyphen. */
+    "[exchange]\nfields=g;\n[cabrillo]\ncontest=FT CHALLENGE\n",
+    "[exchange]\nfields=g;\n[cabrillo]\ncontest=ft-challenge\n",
   };
   for (gsize i = 0; i < G_N_ELEMENTS (bad); i++)
     {
@@ -2483,6 +2545,251 @@ test_score_arrl10 (void)
   logfl_exch_def_free (def);
 }
 
+/* The distance behind the FT Challenge points, against figures that owe
+ * nothing to the formula under test: along a meridian one degree of
+ * latitude is 6371 km × π / 180 = 111.195 km. */
+static void
+test_grid_distance (void)
+{
+  /* JO70 and JO71: the centres lie at 50.5° N and 51.5° N on 15° E. */
+  g_assert_cmpfloat_with_epsilon (logfl_grid_distance_km ("JO70", "JO71"),
+                                  111.195, 0.001);
+  /* Nearly pole to pole along 1° E: 179 degrees. */
+  g_assert_cmpfloat_with_epsilon (logfl_grid_distance_km ("JA00", "JR09"),
+                                  179 * 111.19493, 0.01);
+  /* Short path: AJ00 and RJ90 face each other across the date line, 2° of
+   * longitude apart just off the equator — not 358° the long way round. */
+  double km = logfl_grid_distance_km ("AJ00", "RJ90");
+  g_assert_cmpfloat (km, >, 222.3);
+  g_assert_cmpfloat (km, <, 222.5);
+  /* The same square; any case; a longer locator counts by its square. */
+  g_assert_cmpfloat_with_epsilon (logfl_grid_distance_km ("JO70", "JO70"),
+                                  0.0, 1e-9);
+  g_assert_cmpfloat_with_epsilon (logfl_grid_distance_km ("jo71", "JO70FC"),
+                                  111.195, 0.001);
+  /* No locator on a side, no distance — the sponsors' ZZ00 among them. */
+  static const char *const none[] = { NULL, "", "JO7", "J070", "ZZ00",
+                                      "SO70", "JO7X" };
+  for (gsize i = 0; i < G_N_ELEMENTS (none); i++)
+    {
+      g_assert_cmpfloat (logfl_grid_distance_km (none[i], "JO70"), <, 0);
+      g_assert_cmpfloat (logfl_grid_distance_km ("JO70", none[i]), <, 0);
+    }
+}
+
+/* An FT program's QSO in a contest worked with the standard messages: only
+ * a definition whose exchange is the grid takes it, and the two grids of
+ * the packet become the exchange. */
+static void
+test_exch_ft (void)
+{
+  GError *err = NULL;
+  guint n = 0;
+  const LogflContestPreset *p = logfl_contest_presets (&n);
+  for (guint i = 0; i < n; i++)
+    {
+      gboolean ftc = g_str_equal (p[i].name, "FT Challenge");
+      LogflExchDef *d = logfl_exch_def_parse (p[i].exch_def, &err);
+      g_assert_no_error (err);
+      g_assert_cmpint (logfl_exch_def_takes_ft (d), ==, ftc);
+      /* … and it alone counts a station once per band, whatever the mode. */
+      g_assert_cmpstr (logfl_exch_def_dup_mode (d, "FT4"), ==,
+                       ftc ? NULL : "FT4");
+      logfl_exch_def_free (d);
+    }
+  g_assert_false (logfl_exch_def_takes_ft (NULL));
+  g_assert_cmpstr (logfl_exch_def_dup_mode (NULL, "CW"), ==, "CW");
+
+  LogflExchDef *def = logfl_exch_def_parse (
+      preset_named ("FT Challenge")->exch_def, &err);
+  g_assert_no_error (err);
+
+  /* Both grids in the packet, ours longer than the four characters that
+   * went out; GRIDSQUARE stays as handed over. */
+  LogflQso *q = mk_qso ("G7BTP", "20m", "FT4", 1000);
+  q->gridsquare = g_strdup ("io93");
+  q->my_gridsquare = g_strdup ("JO70fc");
+  q->srx_string = g_strdup ("stale");
+  logfl_exch_apply_ft (def, "JO60", q);
+  g_assert_cmpstr (q->stx_string, ==, "JO70");
+  g_assert_cmpstr (q->srx_string, ==, "IO93");
+  g_assert_cmpstr (q->gridsquare, ==, "io93");
+  g_assert_null (q->extras);
+  logfl_qso_free (q);
+
+  /* The station answered with the report: no grid, nothing received — and
+   * our own grid from the contest when the packet names none. */
+  q = mk_qso ("DL1ABC", "20m", "FT8", 1001);
+  logfl_exch_apply_ft (def, " jo70 ", q);
+  g_assert_cmpstr (q->stx_string, ==, "JO70");
+  g_assert_null (q->srx_string);
+  logfl_qso_free (q);
+  q = mk_qso ("DL1ABC", "20m", "FT8", 1002);
+  logfl_exch_apply_ft (def, NULL, q);
+  g_assert_null (q->stx_string);
+  g_assert_null (q->srx_string);
+  logfl_qso_free (q);
+
+  /* Typed into the entry row, the grid lands in GRIDSQUARE and in the
+   * exchange, with no tag in extras; an edit of the exchange takes the
+   * column along, and an emptied exchange empties it. */
+  q = logfl_qso_new ();
+  const char *typed[] = { "jn00" };
+  logfl_exch_apply (def, typed, 1, "jo70", 0, q);
+  g_assert_cmpstr (q->gridsquare, ==, "JN00");
+  g_assert_cmpstr (q->srx_string, ==, "JN00");
+  g_assert_cmpstr (q->stx_string, ==, "JO70");
+  g_assert_null (q->extras);
+  edit_rcvd (def, q, "JN01");
+  g_assert_cmpstr (q->gridsquare, ==, "JN01");
+  g_assert_null (q->extras);
+  edit_rcvd (def, q, NULL);
+  g_assert_null (q->gridsquare);
+  g_assert_null (q->extras);
+  logfl_qso_free (q);
+  logfl_exch_def_free (def);
+}
+
+/* The store's contest dup question without a mode: the call on the band,
+ * whatever it was worked in — and still this contest alone. */
+static void
+test_dup_any_mode (void)
+{
+  GError *err = NULL;
+  LogflStore *s = mem_store ();
+  LogflContest *c = mk_contest (s, "FT Challenge 2026", NULL,
+                                preset_named ("FT Challenge")->exch_def);
+  add_cqso (s, c->id, "G7BTP", "20m", "FT8", 1700000000, 0);
+  add_cqso (s, 0, "DL1ABC", "20m", "FT8", 1700000060, 0);   /* main log */
+
+  gboolean dup = TRUE;
+  g_assert_true (logfl_store_contest_dup_check (s, c->id, "G7BTP", "20m",
+                                                "FT4", &dup, &err));
+  g_assert_false (dup);
+  g_assert_true (logfl_store_contest_dup_check (s, c->id, "g7btp", "20M",
+                                                NULL, &dup, &err));
+  g_assert_true (dup);
+  g_assert_true (logfl_store_contest_dup_check (s, c->id, "G7BTP", "20m",
+                                                "", &dup, &err));
+  g_assert_true (dup);
+  g_assert_true (logfl_store_contest_dup_check (s, c->id, "G7BTP", "15m",
+                                                NULL, &dup, &err));
+  g_assert_false (dup);
+  g_assert_true (logfl_store_contest_dup_check (s, c->id, "DL1ABC", "20m",
+                                                NULL, &dup, &err));
+  g_assert_false (dup);
+  g_assert_no_error (err);
+
+  logfl_contest_free (c);
+  logfl_store_close (s);
+}
+
+/* An FT Challenge QSO as the UDP link leaves it: our grid sent, theirs
+ * received — NULL for a station that never sent one. */
+static void
+add_ftqso (GPtrArray *a, gint64 id, const char *call, const char *band,
+           const char *mode, const char *rcvd)
+{
+  add_sqso (a, id, call, band, mode, rcvd);
+  ((LogflQso *) a->pdata[0])->stx_string = g_strdup ("JO70");
+}
+
+/* FT Challenge from JO70 (centre 50.5° N, 15° E). The distances in the
+ * comments are great-circle km to the centre of the square received. */
+static void
+test_score_ftc (void)
+{
+  GError *err = NULL;
+  const LogflContestPreset *preset = preset_named ("FT Challenge");
+  LogflExchDef *def = logfl_exch_def_parse (preset->exch_def, &err);
+  g_assert_no_error (err);
+
+  LogflCty *cty = load_cty ();
+  GPtrArray *qsos = g_ptr_array_new_with_free_func (
+      (GDestroyNotify) logfl_qso_free);
+  add_ftqso (qsos, 1, "G7BTP", "20m", "FT8", "IO93");   /* 1142: 1, IO       */
+  add_ftqso (qsos, 2, "TF3ABC", "20m", "FT8", "HP94");  /* 2598: 1, HP       */
+  add_ftqso (qsos, 3, "UA9ABC", "20m", "FT4", "MO05");  /* 3069: 2, MO       */
+  add_ftqso (qsos, 4, "EA8ABC", "20m", "FT8", "IL18");  /* 3627: 2, IL       */
+  add_ftqso (qsos, 5, "K1ABC", "20m", "FT8", "FN42");   /* 6267: 3, FN       */
+  add_ftqso (qsos, 6, "K6ABC", "20m", "FT4", "CM97");   /* 9326: 4, CM       */
+  add_ftqso (qsos, 7, "DL1ABC", "20m", "FT8", NULL);    /* no grid: 1, none  */
+  add_ftqso (qsos, 8, "DL2ABC", "20m", "FT8", "ZZ00");  /* ZZ00: 1, none     */
+  add_ftqso (qsos, 9, "G7BTP", "20m", "FT4", "IO93");   /* FT4 after FT8 on
+                                                           the band: dupe    */
+  add_ftqso (qsos, 10, "G7BTP", "15m", "FT4", "IO93");  /* 1, IO again: on
+                                                           15 m              */
+  add_ftqso (qsos, 11, "G8XYZ", "20m", "FT8", "IO91");  /* 1; IO known on
+                                                           20 m              */
+  add_ftqso (qsos, 12, "OK2XYZ", "20m", "FT8", "JO70"); /* our own square:
+                                                           0 km, 1, JO       */
+  /* No grid in the sent exchange: the station's own stands in, by its
+   * square. */
+  add_sqso (qsos, 13, "VK2ABC", "15m", "FT8", "QF56");  /* 15995: 6, QF      */
+  ((LogflQso *) qsos->pdata[0])->my_gridsquare = g_strdup ("JO70FC");
+  add_ftqso (qsos, 14, "F5ABC", "15m", "FT8", "jn00ab"); /* 1553: 1, JN — as
+                                                            typed            */
+  LogflContestTotals tot;
+  GHashTable *scores =
+    logfl_contest_score (def, cty, "OK1BR", qsos, &tot);
+  g_assert_nonnull (scores);
+  g_assert_true (tot.have_points);
+  g_assert_true (tot.have_mult);
+  g_assert_cmpint (tot.points, ==, 25);
+  /* 20 m: IO HP MO IL FN CM JO; 15 m: IO QF JN. */
+  g_assert_cmpint (tot.mults, ==, 10);
+  g_assert_cmpint (tot.total, ==, 250);
+
+  g_assert_cmpint (score_of (scores, 1)->points, ==, 1);
+  g_assert_cmpstr (score_of (scores, 1)->mult, ==, "IO");
+  g_assert_cmpint (score_of (scores, 2)->points, ==, 1);
+  g_assert_cmpstr (score_of (scores, 2)->mult, ==, "HP");
+  g_assert_cmpint (score_of (scores, 3)->points, ==, 2);
+  g_assert_cmpstr (score_of (scores, 3)->mult, ==, "MO");
+  g_assert_cmpint (score_of (scores, 4)->points, ==, 2);
+  g_assert_cmpint (score_of (scores, 5)->points, ==, 3);
+  g_assert_cmpstr (score_of (scores, 5)->mult, ==, "FN");
+  g_assert_cmpint (score_of (scores, 6)->points, ==, 4);
+  g_assert_cmpint (score_of (scores, 7)->points, ==, 1);
+  g_assert_null (score_of (scores, 7)->mult);
+  g_assert_cmpint (score_of (scores, 8)->points, ==, 1);
+  g_assert_null (score_of (scores, 8)->mult);
+  g_assert_cmpint (score_of (scores, 9)->points, ==, 0);
+  g_assert_null (score_of (scores, 9)->mult);
+  g_assert_cmpint (score_of (scores, 10)->points, ==, 1);
+  g_assert_cmpstr (score_of (scores, 10)->mult, ==, "IO");
+  g_assert_cmpint (score_of (scores, 11)->points, ==, 1);
+  g_assert_null (score_of (scores, 11)->mult);
+  g_assert_cmpint (score_of (scores, 12)->points, ==, 1);
+  g_assert_cmpstr (score_of (scores, 12)->mult, ==, "JO");
+  g_assert_cmpint (score_of (scores, 13)->points, ==, 6);
+  g_assert_cmpstr (score_of (scores, 13)->mult, ==, "QF");
+  g_assert_cmpint (score_of (scores, 14)->points, ==, 1);
+  g_assert_cmpstr (score_of (scores, 14)->mult, ==, "JN");
+  g_hash_table_unref (scores);
+  logfl_exch_def_free (def);
+
+  /* The same log under the app's own dup rule: the FT4 QSO with G7BTP is
+   * a second QSO there, and scores its point. */
+  GString *text = g_string_new (preset->exch_def);
+  g_assert_cmpuint (g_string_replace (text, "dup=band\n", "dup=band-mode\n",
+                                      0), ==, 1);
+  def = logfl_exch_def_parse (text->str, &err);
+  g_assert_no_error (err);
+  g_string_free (text, TRUE);
+  g_assert_false (def->dup_any_mode);
+  scores = logfl_contest_score (def, cty, "OK1BR", qsos, &tot);
+  g_assert_nonnull (scores);
+  g_assert_cmpint (score_of (scores, 9)->points, ==, 1);
+  g_assert_cmpint (tot.points, ==, 26);
+  g_assert_cmpint (tot.mults, ==, 10);
+  g_hash_table_unref (scores);
+
+  g_ptr_array_unref (qsos);
+  logfl_cty_free (cty);
+  logfl_exch_def_free (def);
+}
+
 /* The four scopes a multiplier can be new in, over one and the same log:
  * five German stations on 20 m CW, 20 m SSB, 15 m CW, 20 m CW again and
  * 20 m FM — phone like SSB. */
@@ -2672,7 +2979,9 @@ test_contest_id_for_mode (void)
   for (guint i = 0; i < n; i++)
     {
       if (!p[i].adif_id)
-        continue;                /* Custom */
+        continue;                /* Custom; FT Challenge — ADIF lists no
+                                    id for it, and the preset prefills
+                                    none */
       gboolean parted = FALSE;
       for (gsize m = 0; m < G_N_ELEMENTS (modes); m++)
         {
@@ -2867,6 +3176,10 @@ main (int argc, char **argv)
   g_test_add_func ("/contest/score/iaru", test_score_iaru);
   g_test_add_func ("/contest/score/lzdx", test_score_lzdx);
   g_test_add_func ("/contest/score/arrl10", test_score_arrl10);
+  g_test_add_func ("/contest/grid-distance", test_grid_distance);
+  g_test_add_func ("/contest/exch-ft", test_exch_ft);
+  g_test_add_func ("/contest/dup-any-mode", test_dup_any_mode);
+  g_test_add_func ("/contest/score/ft-challenge", test_score_ftc);
   g_test_add_func ("/contest/score/mult-scope", test_score_mult_scope);
   g_test_add_func ("/contest/expects-text", test_expects_text);
   g_test_add_func ("/contest/score/unavailable", test_score_unavailable);

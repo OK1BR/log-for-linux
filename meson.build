@@ -23,6 +23,8 @@ gtk_dep    = dependency('gtk4')                # app front-end
 adw_dep    = dependency('libadwaita-1')        # app control surface
 sqlite_dep = dependency('sqlite3')             # M1: canonical log store
 lws_dep    = dependency('libwebsockets')       # M4: TCI client transport
+m_dep      = meson.get_compiler('c').find_library('m', required : false)
+                                               # grid distance (contest.c)
 
 engine_inc = include_directories('src/engine')
 
@@ -40,7 +42,7 @@ engine_sources = [
   'src/engine/cabrillo.c',     # M9: Cabrillo v3 contest log export
   'src/engine/cty.c',          # country/continent from a call (cty.dat)
 ]
-engine_deps = [glib_dep, gio_dep, sqlite_dep, lws_dep]
+engine_deps = [glib_dep, gio_dep, sqlite_dep, lws_dep, m_dep]
 
 engine_lib = static_library('logfl-engine',
   engine_sources,

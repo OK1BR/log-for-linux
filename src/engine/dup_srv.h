@@ -11,7 +11,8 @@
  * INV = no valid contest QSO possible under the ACTIVE CONTEST's rules
  * (e.g. WAE: an EU station for an EU operator) — the strongest "skip"
  * signal, the skimmer paints those grey. DUP = duplicate under the active
- * contest rule (same call+band+mode in this contest), B4 = worked before
+ * contest rule (same call+band+mode in this contest; call+band where the
+ * contest counts a station once per band), B4 = worked before
  * in the active scope (this contest when one is running, else anywhere in
  * the log), NEW = none of those. Malformed requests get no reply — the
  * client treats a timeout as "unknown" and keeps its default color.

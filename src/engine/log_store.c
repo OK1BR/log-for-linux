@@ -984,7 +984,7 @@ logfl_store_contest_dup_check (LogflStore *s, gint64 contest_id,
   sqlite3_stmt *st = NULL;
   if (sqlite3_prepare_v2 (s->db,
         "SELECT EXISTS (SELECT 1 FROM qso WHERE contest_ref=?1"
-        " AND call=?2 AND band=?3 AND mode=?4);",
+        " AND call=?2 AND band=?3 AND (?4 IS NULL OR mode=?4));",
         -1, &st, NULL) != SQLITE_OK)
     {
       sql_fail (s->db, "contest-dup", error);

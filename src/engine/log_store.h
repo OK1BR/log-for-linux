@@ -185,7 +185,9 @@ gboolean logfl_store_serial_next (LogflStore *s, gint64 contest_id,
                                   guint *next, GError **error);
 
 /* Contest dup: same call+band+mode already logged in this contest,
- * regardless of time. */
+ * regardless of time. A NULL (or empty) mode asks for the call on the band
+ * in any mode — the question of a contest that counts a station once per
+ * band (logfl_exch_def_dup_mode hands the right one over). */
 gboolean logfl_store_contest_dup_check (LogflStore *s, gint64 contest_id,
                                         const char *call, const char *band,
                                         const char *mode,

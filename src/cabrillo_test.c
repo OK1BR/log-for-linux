@@ -400,6 +400,58 @@ test_placeholders (void)
   logfl_store_close (s);
 }
 
+/* FT Challenge (rttycontesting.com/ft-challenge/cabrillo): the SNR reports
+ * sit in the RST columns and the 4-character grids are the exchange —
+ * "ZZ00" where the station never sent its grid, the sponsor's stand-in,
+ * from the definition's placeholder. The sponsor's own line:
+ * QSO: 14090 DG 2024-12-07 1833 W0YK -03 CM97 KL7DE +01 BE49 */
+static void
+test_ft_challenge (void)
+{
+  GError *err = NULL;
+  LogflStore *s = mem_store ();
+  guint n = 0;
+  const LogflContestPreset *p = logfl_contest_presets (&n);
+  const LogflContestPreset *ftc = NULL;
+  for (guint i = 0; i < n; i++)
+    if (g_str_equal (p[i].name, "FT Challenge"))
+      ftc = &p[i];
+  g_assert_nonnull (ftc);
+  LogflContest *c = logfl_contest_new ();
+  c->name = g_strdup ("FT Challenge 2026");
+  c->exch_def = g_strdup (ftc->exch_def);
+  c->my_exch = g_strdup ("JO70");
+  g_assert_true (logfl_store_contest_add (s, c, &err));
+  gint64 id = c->id;
+  logfl_contest_free (c);
+
+  const gint64 T = 1796493600;         /* 2026-12-05 18:00:00 UTC */
+  add_qso (s, id, "G7BTP", "20m", 14.08071, "FT4", T + 33 * 60, "-05", "+03",
+           0, "JO70", 0, "IO93");
+  add_qso (s, id, "DL1ABC", "20m", 14.09123, "FT8", T + 34 * 60, "-13", "-07",
+           0, "JO70", 0, NULL);
+
+  LogflCabrilloOpts o = OPTS;
+  o.contest = "FT-CHALLENGE";
+  o.cat_mode = "DIGI";
+  char *out = logfl_cabrillo_export (s, id, &o, &n, &err);
+  g_assert_no_error (err);
+  g_assert_cmpuint (n, ==, 2);
+  g_assert_nonnull (strstr (out, "CONTEST: FT-CHALLENGE\n"));
+  char *g7 = g_strdup_printf (
+      "QSO: 14081 DG 2026-12-05 1833 %-13s -05 %-6s %-13s +03 IO93\n",
+      "OK1BR", "JO70", "G7BTP");
+  g_assert_nonnull (strstr (out, g7));
+  char *dl = g_strdup_printf (
+      "QSO: 14091 DG 2026-12-05 1834 %-13s -13 %-6s %-13s -07 ZZ00\n",
+      "OK1BR", "JO70", "DL1ABC");
+  g_assert_nonnull (strstr (out, dl));
+  g_free (dl);
+  g_free (g7);
+  g_free (out);
+  logfl_store_close (s);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -412,5 +464,6 @@ main (int argc, char **argv)
                    test_categories_from_log);
   g_test_add_func ("/cabrillo/pick-and-new-tags", test_pick_and_new_tags);
   g_test_add_func ("/cabrillo/placeholders", test_placeholders);
+  g_test_add_func ("/cabrillo/ft-challenge", test_ft_challenge);
   return g_test_run ();
 }

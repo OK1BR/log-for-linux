@@ -902,6 +902,28 @@ validity_for_call (LogflWindow *self, const char *call,
                                      *theirs_ok ? theirs : NULL);
 }
 
+/* Is `call` in the active contest's log already, under that contest's dup
+ * rule — once per band and mode, or once per band where its definition
+ * says so (FT Challenge: FT4 after FT8 is a dupe)? FALSE outside a
+ * contest, and for a question that names no mode under the per-mode rule:
+ * there is no QSO it could be a repeat of. */
+static gboolean
+contest_is_dup (LogflWindow *self, const char *call, const char *band,
+                const char *mode)
+{
+  if (!self->contest || !self->store)
+    return FALSE;
+  gboolean any_mode = self->exch_def && self->exch_def->dup_any_mode;
+  if (!any_mode && (!mode || !*mode))
+    return FALSE;
+  gboolean dup = FALSE;
+  logfl_store_contest_dup_check (self->store, self->contest->id, call, band,
+                                 logfl_exch_def_dup_mode (self->exch_def,
+                                                          mode),
+                                 &dup, NULL);
+  return dup;
+}
+
 /* Why the active contest's rule rules `theirs` out — the bare reason, one
  * wording for the worked-before line and the confirm dialog so the two
  * never drift. An entity-list rule names its list ("not Scandinavian") —
@@ -1031,12 +1053,9 @@ update_wb4 (LogflWindow *self)
    * counts both see only this contest, so a call worked last week in some
    * other log still reads "New call". Outside a contest the whole log
    * answers. */
-  gboolean contest_dup = FALSE;
-  if (self->contest)
-    logfl_store_contest_dup_check (self->store, self->contest->id, call,
-                                   dd_selected (self->band_dd, bands),
-                                   dd_selected (self->mode_dd, modes),
-                                   &contest_dup, NULL);
+  gboolean contest_dup =
+    contest_is_dup (self, call, dd_selected (self->band_dd, bands),
+                    dd_selected (self->mode_dd, modes));
 
   LogflWorkedB4 wb;
   if (!logfl_store_worked_b4 (self->store,
@@ -1389,12 +1408,12 @@ log_qso (LogflWindow *self)
   LogflQso *q = logfl_qso_new ();
   apply_entry_to_qso (self, q);
 
-  /* Contest rules: one QSO per call+band+mode for the whole contest;
-   * outside a contest the ±5 min window applies. */
+  /* Contest rules: one QSO per call+band+mode for the whole contest — per
+   * call+band where the contest counts a station once per band; outside a
+   * contest the ±5 min window applies. */
   gboolean dup = FALSE;
   if (self->contest)
-    logfl_store_contest_dup_check (self->store, self->contest->id, q->call,
-                                   q->band, q->mode, &dup, NULL);
+    dup = contest_is_dup (self, q->call, q->band, q->mode);
   else
     logfl_store_dup_check (self->store, q->call, q->band, q->mode, q->ts,
                            DUP_WINDOW_S, &dup, NULL);
@@ -2429,6 +2448,39 @@ wsjtx_set_status (LogflWindow *self, const char *txt)
     gtk_label_set_text (GTK_LABEL (self->wsjtx_label), txt ? txt : "");
 }
 
+/* Is the active contest one the FT program's QSOs belong to — worked with
+ * the standard messages, the grid for an exchange (FT Challenge)? Then a
+ * QSO Logged lands there and worked-before is asked there. Under any other
+ * contest, and under none, both go by the whole log: a CW contest left
+ * switched on over the week must neither take an FT8 QSO nor wipe the
+ * worked marks off the FT program's screen. */
+static gboolean
+wsjtx_in_contest (LogflWindow *self)
+{
+  return self->contest && self->exch_def
+         && logfl_exch_def_takes_ft (self->exch_def);
+}
+
+/* The log a worked-before question from the FT program is asked in. */
+static gint64
+wsjtx_scope (LogflWindow *self)
+{
+  return wsjtx_in_contest (self) ? self->contest->id
+                                 : LOGFL_QUERY_CONTEST_ALL;
+}
+
+/* Worked before, as the FT program is to mark it: on THIS band and mode
+ * (Richard 2026-11-09: a station worked on FT4 is still new on FT8, and
+ * new again on another band — n_total would paint every band yellow). In
+ * a contest that counts a station once per band the mode drops out: there
+ * the FT8 QSO made the FT4 one a dupe. */
+static guint
+wsjtx_worked (LogflWindow *self, const LogflWorkedB4 *wb)
+{
+  return wsjtx_in_contest (self) && self->exch_def->dup_any_mode
+             ? wb->n_band : wb->n_band_mode;
+}
+
 static void
 on_wsjtx_logged (LogflQso *q, const LogflWsjtxQsoLogged *raw, gpointer user_data)
 {
@@ -2439,8 +2491,6 @@ on_wsjtx_logged (LogflQso *q, const LogflWsjtxQsoLogged *raw, gpointer user_data
       logfl_qso_free (q);
       return;
     }
-  /* An auto-logged QSO always lands in the main log (contest_ref stays 0),
-   * whatever contest is active — FT8/FT4 contest support is issue #13. */
 
   /* Prefer station call from prefs when the packet left it empty. */
   if ((!q->station_callsign || !q->station_callsign[0]) &&
@@ -2466,9 +2516,23 @@ on_wsjtx_logged (LogflQso *q, const LogflWsjtxQsoLogged *raw, gpointer user_data
       logfl_qso_free (q);
       return;
     }
+  /* Main log (contest_ref stays 0) — or the active contest, when it is one
+   * of the FT program's: the two grids become the exchange. A dupe under
+   * the contest's rule is logged like any other QSO and only said to be
+   * one: the sponsor scores it zero and wants it left in (FT Challenge
+   * FAQ — the other station gets a NIL for a QSO taken out). */
+  gboolean contest_dup = FALSE;
+  if (wsjtx_in_contest (self))
+    {
+      q->contest_ref = self->contest->id;
+      logfl_exch_apply_ft (self->exch_def, self->contest->my_exch, q);
+      contest_dup = contest_is_dup (self, q->call, q->band, q->mode);
+    }
   if (logfl_store_add (self->store, q, &err))
     {
-      toast (self, "WSJT-X: logged %s · %s · %s", q->call, q->band, q->mode);
+      toast (self, contest_dup ? "WSJT-X: logged %s · %s · %s — dupe, 0 points"
+                               : "WSJT-X: logged %s · %s · %s",
+             q->call, q->band, q->mode);
       reload (self);
       dup_notify (self, q->call, q->band, q->mode);
     }
@@ -2491,16 +2555,11 @@ on_wsjtx_status (const LogflWsjtxStatus *st, gpointer user_data)
   if (st->dial_hz > 0)
     band = logfl_adif_band_for_freq ((double) st->dial_hz / 1e6);
   LogflWorkedB4 wb = { 0 };
-  if (!logfl_store_worked_b4 (self->store,
-                              self->contest ? self->contest->id
-                                            : LOGFL_QUERY_CONTEST_ALL,
+  if (!logfl_store_worked_b4 (self->store, wsjtx_scope (self),
                               st->dx_call, band, st->mode, &wb, NULL))
     return;
-  /* Worked before means on THIS band and mode (Richard 2026-11-09: a station
-   * worked on FT4 is still new on FT8, and new again on another band) —
-   * n_total would paint every band yellow. */
   logfl_wsjtx_server_highlight_b4 (self->wsjtx, st->hdr.id, st->dx_call,
-                                   wb.n_band_mode, NULL);
+                                   wsjtx_worked (self, &wb), NULL);
 }
 
 /* The DXCC entity of a call as a key: the primary prefix, with the WAE-only
@@ -2549,6 +2608,10 @@ wsjtx_dxcc_add (const char *call, const char *band, const char *mode,
  * dial, the mode from its Status), so the whole Band Activity is marked, not
  * just the DX call: yellow = worked on this band and mode, magenta = its
  * DXCC entity is not in the log on this band and mode, nothing otherwise.
+ * In a contest of the FT program's own (wsjtx_in_contest) yellow follows
+ * that contest's dup rule and there is no magenta: the entity is no
+ * multiplier there — the FT Challenge counts grid fields — and in a fresh
+ * contest log the mark would sit on every station decoded.
  * FTX for Linux sends every decode; WSJT-X does too.  Verdicts are cached
  * per call|band|mode until the log changes (reload). */
 static void
@@ -2581,25 +2644,23 @@ on_wsjtx_decode (const LogflWsjtxDecode *d, gpointer user_data)
   else
     {
       LogflWorkedB4 wb = { 0 };
-      if (!logfl_store_worked_b4 (self->store,
-                                  self->contest ? self->contest->id
-                                                : LOGFL_QUERY_CONTEST_ALL,
+      if (!logfl_store_worked_b4 (self->store, wsjtx_scope (self),
                                   call, band, mode, &wb, NULL))
         {
           g_free (key);
           g_free (call);
           return;
         }
-      verdict = wb.n_band_mode > 0 ? 2 : 1;
-      const char *pfx = verdict == 1 ? wsjtx_dxcc_prefix (self, call) : NULL;
+      verdict = wsjtx_worked (self, &wb) > 0 ? 2 : 1;
+      const char *pfx = verdict == 1 && !wsjtx_in_contest (self)
+                            ? wsjtx_dxcc_prefix (self, call) : NULL;
       if (pfx)
         {
           if (!self->wsjtx_dxcc)
             {
               self->wsjtx_dxcc = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
               logfl_store_foreach_call_band_mode (self->store,
-                                                  self->contest ? self->contest->id
-                                                                : LOGFL_QUERY_CONTEST_ALL,
+                                                  wsjtx_scope (self),
                                                   wsjtx_dxcc_add, self, NULL);
             }
           char *ek = wsjtx_dxcc_key (pfx, band, mode);
@@ -2696,14 +2757,10 @@ dup_verdict_for (LogflWindow *self, const char *call, const char *band,
   LogflDupVerdict v = LOGFL_DUP_NEW;
   LogflCtyInfo theirs;
   gboolean theirs_ok = FALSE;
-  gboolean dup = FALSE;
   if (validity_for_call (self, up, &theirs, &theirs_ok) ==
       LOGFL_QSO_NOT_VALID)
     v = LOGFL_DUP_INV;
-  else if (self->contest &&
-           logfl_store_contest_dup_check (self->store, self->contest->id, up,
-                                          band, mode, &dup, NULL) &&
-           dup)
+  else if (contest_is_dup (self, up, band, mode))
     v = LOGFL_DUP_DUP;
   else
     {
@@ -4354,8 +4411,13 @@ on_cabrillo_file_ready (GObject *source, GAsyncResult *res,
  * CQ-WW-SSB, which with -CW is all cqww.com's robot takes — while MIXED or
  * an empty log leaves the stored id; the row stays editable either way. */
 static char *
-cabrillo_contest_guess (const LogflContest *c, const char *log_mode)
+cabrillo_contest_guess (const LogflContest *c, const LogflExchDef *def,
+                        const char *log_mode)
 {
+  /* A contest ADIF has no Contest_ID for carries the sponsor's value in
+   * its definition (FT Challenge). */
+  if (def && def->cab_contest)
+    return g_strdup (def->cab_contest);
   if (g_strcmp0 (c->adif_id, "EU-HF") == 0)
     return g_strdup ("EUHFC");
   if (g_strcmp0 (c->adif_id, "YOHFDX") == 0)
@@ -4605,7 +4667,8 @@ act_cabrillo (GSimpleAction *action, GVariant *param, gpointer user_data)
 
   AdwPreferencesGroup *lg = ADW_PREFERENCES_GROUP (g_object_new (
       ADW_TYPE_PREFERENCES_GROUP, "title", "Log", NULL));
-  char *guess = cabrillo_contest_guess (self->contest, log_mode);
+  char *guess = cabrillo_contest_guess (self->contest, self->exch_def,
+                                        log_mode);
   cd->contest_row = cab_row (lg, "CONTEST", guess);
   g_free (guess);
   cd->call_row = cab_row (lg, "CALLSIGN",

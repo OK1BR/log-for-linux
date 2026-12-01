@@ -55,14 +55,21 @@ entry row always pre-filled with the live VFO — nearly free.
 - **Contests as first-class log sections**: create/switch/delete from the
   header, each contest copies its exchange template at creation. Presets for
   CQ WW, CQ WW RTTY, CQ WPX, IARU HF, OK/OM DX, EUHFC, WAE DX, WAE DX RTTY,
-  CVA DX, SARTG WW RTTY, YO DX, SAC, LZ DX and ARRL 10 m, plus a custom
-  template editor (serial / number / text / auto fields mapped onto ADIF).
+  CVA DX, SARTG WW RTTY, YO DX, SAC, LZ DX, ARRL 10 m and the FT Challenge,
+  plus a custom template editor (serial / number / text / auto fields mapped
+  onto ADIF).
   The main-log view stays clean — contest QSOs live in their section, while
   worked-B4 and statistics stay global
-- Per-contest **sent serials**, whole-contest dup rule (call+band+mode),
+- Per-contest **sent serials**, whole-contest dup rule (call+band+mode, or
+  call+band where the rules count a station once per band),
   received-exchange fields in the entry row — the CQ/ITU zone prefilled from
   the call where cty.dat is certain — exchange column in the table; ADIF
   CONTEST_ID and Cabrillo CONTEST follow the QSO's mode (CQ-WW-SSB, SAC-SSB)
+- **FT4/FT8 contests worked with the standard messages** (FT Challenge): the
+  QSOs the FT program logs over the WSJT-X UDP link join the active contest,
+  the two grids as the exchange and the SNR as the report; points by the
+  distance between the grid squares, grid fields as multipliers, and the
+  worked marks sent back follow the contest's dup rule
 - **Cabrillo v3 export** of the active contest: category dialog with
   dropdowns (persisted) that offer what the contest's own rules allow — a
   preset carries its sponsor's category values, SAC's even by seat (inside
@@ -203,7 +210,8 @@ The plan lives in
   ([#10](https://github.com/OK1BR/log-for-linux/issues/10))
 - Parked on purpose: WAE QTC traffic
   ([#12](https://github.com/OK1BR/log-for-linux/issues/12)), FT8/FT4 contests
-  through WSJT-X ([#13](https://github.com/OK1BR/log-for-linux/issues/13))
+  with an exchange of their own, beyond the grid
+  ([#13](https://github.com/OK1BR/log-for-linux/issues/13))
 
 ## Questions and conversation
 
